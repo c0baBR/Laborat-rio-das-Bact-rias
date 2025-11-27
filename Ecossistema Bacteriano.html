@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Ecossistema Bacteriano — 500×500</title>
+  <style>
+    body { font-family: Inter, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial; margin: 16px; background:#0f172a; color:#e6eef8; }
+    .wrap { display:flex; gap:16px; align-items:flex-start; }
+    .panel { width:300px; }
+    canvas { background: linear-gradient(180deg,#061025,#071233); box-shadow: 0 8px 30px rgba(2,6,23,0.7); border-radius:6px; image-rendering: optimizeSpeed; }
+    h1 { font-size:18px; margin:0 0 8px 0; }
+    label { display:block; font-size:13px; margin:8px 0 4px; }
+    input[type=range] { width:100%; }
+    button { background:#2563eb; color:white; border:none; padding:8px 10px; border-radius:6px; cursor:pointer; margin-right:8px; }
+    .small { font-size:12px; color:#bcd1ff; }
+    .stats { margin-top:12px; font-size:13px; line-height:1.4; }
+    .controls { margin-bottom:8px; }
+    .credits { margin-top:12px; font-size:12px; color:#9fb3ff; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div>
+      <h1>Ecossistema Bacteriano (500×500)</h1>
+      <canvas id="world" width="500" height="500"></canvas>
+      <div class="small">Ambiente fechado — sem entrada externa de nutrientes. Biomassa é reciclada quando bactérias morrem.</div>
+    </div>
+
+    <div class="panel">
+      <div class="controls">
+        <button id="btnPlay">Iniciar</button>
+        <button id="btnStep">Passo</button>
+        <button id="btnReset">Reset</button>
+      </div>
+
+      <label>Velocidade (FPS aprox.) <span id="lblSpeed">60</span></label>
+      <input id="speed" type="range" min="5" max="120" value="60">
+
+      <label>População inicial: <span id="lblInit">30</span></label>
+      <input id="initCount" type="range" min="1" max="300" value="30">
+
+      <label>Taxa de reprodução (energia mínima)</label>
+      <input id="reproThresh" type="range" min="20" max="200" value="80">
+
+      <label>Taxa de consumo por passo</label>
+      <input id="consumption" type="range" min="0.1" max="4.0" step="0.1" value="0.8">
+
+      <label><input type="checkbox" id="mutate" checked> Habilitar mutação (herança variável)</label>
+
+      <div class="stats" id="stats">
+        ---
+      </div>
+
+      <div class="credits">
+        Simulação criada em HTML5 + JavaScript.<br>
+        Ambiente fechado: nutrientes iniciais + reciclagem via morte/respiração.
+      </div>
+    </div>
+  </div>
+
+  <script>
+  // Ecossistema bacteriano simples — ambiente fechado
+  (function(){
+    const canvas = document.getElementById('world');
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width, H = canvas.height;
+
+    // Grid para nutrientes (nome: nutrient) e resíduos (waste)
+    const CELL = 10; // tamanho do pixel de célula (10x10 -> 50x50 grid)
+    const COLS = Math.ceil(W/CELL), ROWS = Math.ceil(H/CELL);
+
+    // Parâmetros ajustáveis via UI
+    const ui = {
+      speedEl: document.getElementById('speed'),
+      lblSpeed: document.getElementById('lblSpeed'),
+      initCount: document.getElementById('initCount'),
+      lblInit: document.getElementById('lblInit'),
+      reproThreshEl: document.getElementById('reproThresh'),
+      consumptionEl: document.getElementById('consumption'),
+      mutateEl: document.getElementById('mutate'),
+      statsEl: document.getElementById('stats'),
+      btnPlay: document.getElementById('btnPlay'),
+      btnStep: document.getElementById('btnStep'),
+      btnReset: document.getElementById('btnReset')
+    };
+
+    ui.lblInit.textContent = ui.initCount.value;
+    ui.lblSpeed.textContent = ui.speedEl.value;
+
+    // World state
+    let nutrient = new Float32Array(COLS*ROWS); // quantidade de nutrientes por célula
+    let waste = new Float32Array(COLS*ROWS); // resíduos que podem ser reciclados
+
+    // Bactérias
+    let bacteria = [];
+
+    // Conservação: totalEnergy + totalNutrients constant-ish (modulo rounding)
+    let totalInitialNutrients = 0;
+
+    // Simulation parameters
+    let lastTime = 0;
+    let running = false;
+    let stepRequested = false;
+
+    function cellIndex(ci, r){ return r*COLS + ci; }
+
+    function initWorld(){
+      // preencher campo de nutrientes (fechado): usam uma distribuição aleatória suave
+      for(let r=0;r<ROWS;r++){
+        for(let c=0;c<COLS;c++){
+          const idx = cellIndex(c,r);
+          // criar variação local
+          nutrient[idx] = 5 + Math.random()*10 + 6*Math.sin(c/3)*Math.cos(r/4);
+          waste[idx] = 0;
+        }
+      }
+      totalInitialNutrients = nutrient.reduce((s,v)=>s+v,0);
+
+      // popula bactéria inicial
+      bacteria = [];
+      const n = parseInt(ui.initCount.value,10);
+      for(let i=0;i<n;i++) bacteria.push(randomBacterium());
+
+      updateStats();
+      draw();
+    }
+
+    function randomBacterium(){
+      // propriedades simples: position, energy, size, color(hue), age
+      const x = Math.random()*W;
+      const y = Math.random()*H;
+      const energy = 30 + Math.random()*40; // energia inicial
+      const size = 3 + Math.random()*3;
+      const hue = Math.floor(120 + Math.random()*100); // verde-ciano
+      return { x,y, energy, size, hue, age:0 };
+    }
+
+    // Behavior functions
+    function step(dt){
+      // dt is time delta in seconds (approx)
+      const consumptionRate = parseFloat(ui.consumptionEl.value);
+      const reproThresh = parseFloat(ui.reproThreshEl.value);
+      const allowMutation = ui.mutateEl.checked;
+
+      // Nutrients diffusion (simple kernel) — conservative
+      diffuse(nutrient, 0.12);
+      // waste slowly converts back to nutrients to close the loop
+      for(let i=0;i<nutrient.length;i++){
+        const recovered = waste[i]*0.01*dt; // small fraction per second
+        nutrient[i] += recovered;
+        waste[i] -= recovered;
+      }
+
+      // update bacteria
+      for(let i=bacteria.length-1;i>=0;i--){
+        const b = bacteria[i];
+        b.age += dt;
+
+        // movement: random walk biased by nutrient gradient (chemotaxis)
+        const cx = Math.floor(b.x / CELL);
+        const cy = Math.floor(b.y / CELL);
+        let bestDir = {dx:(Math.random()-0.5)*2, dy:(Math.random()-0.5)*2};
+        // sample neighbors and bias towards higher nutrient
+        const baseIdx = (cy*COLS + cx);
+        let bestVal = nutrient[ Math.max(0, Math.min(baseIdx, nutrient.length-1)) ];
+        for(let oy=-1; oy<=1; oy++){
+          for(let ox=-1; ox<=1; ox++){
+            const nc = cx+ox, nr = cy+oy;
+            if(nc<0||nr<0||nc>=COLS||nr>=ROWS) continue;
+            const idx = cellIndex(nc,nr);
+            if(nutrient[idx] > bestVal){
+              bestVal = nutrient[idx];
+              bestDir = {dx:ox, dy:oy};
+            }
+          }
+        }
+        // move
+        const speed = 10 * (1 + (b.size-3)/3); // speed scales with size a bit
+        b.x += (bestDir.dx*0.5 + (Math.random()-0.5))*speed*dt;
+        b.y += (bestDir.dy*0.5 + (Math.random()-0.5))*speed*dt;
+        // bounds wrap-around (torus) to simulate closed vessel
+        if(b.x < 0) b.x += W; if(b.x >= W) b.x -= W;
+        if(b.y < 0) b.y += H; if(b.y >= H) b.y -= H;
+
+        // consume nutrient at cell
+        const cix = Math.floor(b.x/CELL), ciy = Math.floor(b.y/CELL);
+        const idx = cellIndex(Math.max(0,Math.min(cix,COLS-1)), Math.max(0,Math.min(ciy,ROWS-1)));
+        const available = nutrient[idx];
+        const take = Math.min(available, consumptionRate*dt*(1 + (b.size-3)/3));
+        nutrient[idx] -= take;
+        b.energy += take*4; // efficiency -> energy gained per nutrient
+
+        // metabolism cost
+        const basal = 0.5*dt * (1 + (b.size-3)/2);
+        const activityCost = 0.2*dt;
+        const totalCost = basal + activityCost;
+        b.energy -= totalCost;
+        // generate waste proportional to cost
+        waste[idx] += totalCost*0.6;
+
+        // reproduction
+        if(b.energy >= reproThresh){
+          b.energy *= 0.5; // split energy with child
+          const child = { x: b.x + (Math.random()-0.5)*8, y: b.y + (Math.random()-0.5)*8, energy: b.energy, size: b.size, hue: b.hue, age:0 };
+          if(allowMutation){
+            // small mutation on size and hue
+            if(Math.random() < 0.2){ child.size = Math.max(1.5, b.size + (Math.random()-0.5)*1.2); }
+            if(Math.random() < 0.25){ child.hue = Math.max(0, Math.min(360, b.hue + Math.floor((Math.random()-0.5)*40))); }
+          }
+          bacteria.push(child);
+        }
+
+        // death conditions
+        if(b.energy <= 0 || b.age > 300 + Math.random()*200){
+          // when a bacterium dies, its remaining energy is recycled to local nutrients
+          const recycle = Math.max(0, b.energy) * 1.8; // conversion factor
+          waste[idx] += recycle*0.5;
+          nutrient[idx] += recycle*0.5; // part returns directly
+          bacteria.splice(i,1);
+        }
+      }
+
+      // mild nutrient consumption by background processes to keep dynamics
+      backgroundConsumption(dt);
+
+      // keep populations bounded by converting excess biomass to waste if needed
+      if(bacteria.length > 2000){
+        // cull extra microbes by letting oldest die and recycle
+        const removeCount = Math.floor(bacteria.length - 2000);
+        for(let r=0;r<removeCount;r++){
+          const b = bacteria.shift();
+          const cix = Math.floor(b.x/CELL), ciy = Math.floor(b.y/CELL);
+          const idx = cellIndex(Math.max(0,Math.min(cix,COLS-1)), Math.max(0,Math.min(ciy,ROWS-1)));
+          nutrient[idx] += Math.max(0,b.energy)*1.2;
+        }
+      }
+
+      updateStats();
+    }
+
+    function backgroundConsumption(dt){
+      // small diffusion of nutrients out of system simulated by slight decay
+      const decayRate = 0.0005 * dt;
+      for(let i=0;i<nutrient.length;i++){
+        nutrient[i] *= (1 - decayRate);
+      }
+    }
+
+    function diffuse(field, rate){
+      // simple diffusion (explicit) — conservative
+      const tmp = new Float32Array(field.length);
+      for(let r=0;r<ROWS;r++){
+        for(let c=0;c<COLS;c++){
+          const idx = cellIndex(c,r);
+          let sum = 0, count = 0;
+          for(let oy=-1; oy<=1; oy++){
+            for(let ox=-1; ox<=1; ox++){
+              const nc = c+ox, nr = r+oy;
+              if(nc<0||nr<0||nc>=COLS||nr>=ROWS) continue;
+              sum += field[cellIndex(nc,nr)];
+              count++;
+            }
+          }
+          tmp[idx] = field[idx] + (sum/count - field[idx]) * rate;
+        }
+      }
+      field.set(tmp);
+    }
+
+    function draw(){
+      // background
+      ctx.clearRect(0,0,W,H);
+
+      // draw nutrient field as subtle glow
+      const img = ctx.createImageData(W,H);
+      for(let r=0;r<ROWS;r++){
+        for(let c=0;c<COLS;c++){
+          const val = nutrient[cellIndex(c,r)];
+          // map val->brightness
+          const b = Math.max(0, Math.min(255, Math.floor((val/20)*180 + 20)));
+          // fill cell area
+          for(let yy=0; yy<CELL; yy++){
+            for(let xx=0; xx<CELL; xx++){
+              const px = c*CELL + xx; const py = r*CELL + yy;
+              if(px >= W || py >= H) continue;
+              const pidx = (py*W + px)*4;
+              img.data[pidx+0] = Math.min(40 + b, 255); // r
+              img.data[pidx+1] = Math.min(100 + Math.floor(b*0.6), 255); // g
+              img.data[pidx+2] = Math.min(60 + Math.floor(b*0.2), 255); // b
+              img.data[pidx+3] = 220; // alpha
+            }
+          }
+        }
+      }
+      ctx.putImageData(img,0,0);
+
+      // draw bacteria on top
+      for(const b of bacteria){
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, Math.max(1.2, b.size), 0, Math.PI*2);
+        // color by hue and energy (HSL)
+        const energyNorm = Math.max(0, Math.min(1, b.energy/120));
+        ctx.fillStyle = `hsl(${b.hue} ${40+energyNorm*45}% ${35+energyNorm*20}%)`;
+        ctx.fill();
+        // outline
+        ctx.lineWidth = 0.6;
+        ctx.strokeStyle = 'rgba(12,20,30,0.6)';
+        ctx.stroke();
+      }
+    }
+
+    function updateStats(){
+      const totalN = nutrient.reduce((s,v)=>s+v,0);
+      const totalB = bacteria.length;
+      const avgEnergy = (bacteria.length? (bacteria.reduce((s,b)=>s+b.energy,0)/bacteria.length).toFixed(2) : 0);
+      ui.statsEl.innerHTML = `População: <b>${totalB}</b><br>Energia média: <b>${avgEnergy}</b><br>Total nutrientes: <b>${totalN.toFixed(1)}</b><br>Energia+nutrientes (aprox): <b>${(totalN + bacteria.reduce((s,b)=>s+b.energy,0)).toFixed(1)}</b>`;
+    }
+
+    // Animation loop with adjustable speed
+    function loop(ts){
+      if(!lastTime) lastTime = ts;
+      const fps = parseInt(ui.speedEl.value,10);
+      const stepSec = 1/fps;
+      const delta = (ts - lastTime)/1000;
+      if(running || stepRequested){
+        // advance by fixed steps to keep determinism
+        let acc = delta;
+        while(acc > 0.0001){
+          const dt = Math.min(acc, stepSec);
+          step(dt);
+          acc -= dt;
+          if(!running) break; // if single step requested, stop after one small dt
+        }
+        draw();
+        stepRequested = false;
+      }
+      lastTime = ts;
+      requestAnimationFrame(loop);
+    }
+
+    // UI events
+    ui.speedEl.addEventListener('input', ()=>{ ui.lblSpeed.textContent = ui.speedEl.value; });
+    ui.initCount.addEventListener('input', ()=>{ ui.lblInit.textContent = ui.initCount.value; });
+    ui.btnPlay.addEventListener('click', ()=>{
+      running = !running; ui.btnPlay.textContent = running? 'Pausar' : 'Iniciar';
+    });
+    ui.btnStep.addEventListener('click', ()=>{ stepRequested = true; });
+    ui.btnReset.addEventListener('click', ()=>{ initWorld(); running = false; ui.btnPlay.textContent = 'Iniciar'; });
+
+    // initialize and start loop
+    initWorld();
+    requestAnimationFrame(loop);
+
+    // expose a small API for debugging in console
+    window.__eco = { nutrient, waste, bacteria, reset: initWorld };
+  })();
+  </script>
+</body>
+</html>
